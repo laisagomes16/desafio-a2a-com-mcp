@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import os
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -34,8 +34,8 @@ PORTA = int(os.environ.get("MCP_PORT", "7301"))
 HOST = os.environ.get("MCP_HOST", "127.0.0.1")
 TTL_REQUEST_STATE = 10 * 60  # segundos; o enunciado pede entre 5 e 30 minutos
 
-INICIO_JANELA = 8 * 60  # 08:00, em minutos
-FIM_JANELA = 20 * 60  # 20:00
+INICIO_JANELA = time(8, 0)  # comparado com segundos e microssegundos
+FIM_JANELA = time(20, 0)
 DURACAO_MAXIMA = timedelta(hours=2)
 MAX_ALTERNATIVAS = 3
 FUSO_POLITICA = timezone(timedelta(hours=-3))  # horario de Sao Paulo, como diz a politica
@@ -81,9 +81,7 @@ def validar(sala: str, inicio: str, fim: str) -> tuple[datetime, datetime]:
     ini, fi = _data(inicio), _data(fim)
     if fi <= ini:
         raise ToolError(ERRO_INTERVALO)
-    minuto_ini = ini.hour * 60 + ini.minute
-    minuto_fim = fi.hour * 60 + fi.minute
-    if ini.date() != fi.date() or minuto_ini < INICIO_JANELA or minuto_fim > FIM_JANELA:
+    if ini.date() != fi.date() or ini.time() < INICIO_JANELA or fi.time() > FIM_JANELA:
         raise ToolError(ERRO_JANELA)
     if fi - ini > DURACAO_MAXIMA:
         raise ToolError(ERRO_DURACAO)
@@ -217,6 +215,11 @@ def reservar_sala(
     if not isinstance(escolha, AcceptedElicitation):
         return ReservaOut(reservado=False, motivo="recusado")
     sala_final = sala if escolha.data is None else escolha.data.sala
+    # Defesa em profundidade: o SDK ja reexecuta o resolver no retry e descarta
+    # a resposta se as alternativas mudaram, mas a escrita nunca confia nisso.
+    ini, fi = validar(sala_final, inicio, fim)
+    if conflitos(sala_final, ini, fi):
+        raise ToolError(f"Sala ocupada no intervalo: {sala_final}")
     reserva = criar_reserva(sala_final, inicio, fim, responsavel)
     return ReservaOut(
         reserva=reserva["id"],

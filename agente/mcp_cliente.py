@@ -37,11 +37,13 @@ class RespostaMCP:
 
     @property
     def erro(self) -> dict[str, Any] | None:
-        return self.corpo.get("error")
+        erro = self.corpo.get("error")
+        return erro if isinstance(erro, dict) else None
 
     @property
     def resultado(self) -> dict[str, Any]:
-        return self.corpo.get("result") or {}
+        resultado = self.corpo.get("result")
+        return resultado if isinstance(resultado, dict) else {}
 
 
 class ClienteMCP:

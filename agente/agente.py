@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import sys
+import traceback
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -88,8 +89,11 @@ async def send_message(params: dict[str, Any], traceparent: str | None) -> dict[
     trace = ler_traceparent(traceparent)
 
     task_id = mensagem.get("taskId")
+    if task_id is not None and not isinstance(task_id, str):
+        raise ErroRPC(INVALID_PARAMS, "message.taskId precisa ser texto")
     if not task_id:
-        tarefa = tarefas.criar(mensagem.get("contextId"))
+        context_id = mensagem.get("contextId")
+        tarefa = tarefas.criar(context_id if isinstance(context_id, str) else None)
         if trace:
             tarefa.trace_id, tarefa.trace_flags = trace
         tarefa.historico.append(mensagem)
@@ -154,6 +158,10 @@ async def a2a(request: Request) -> JSONResponse:
         resultado = await metodo(params, request.headers.get("traceparent"))
     except ErroRPC as e:
         return _erro(id_, e.codigo, e.mensagem)
+    except Exception:
+        # Nunca devolver um 500 em texto: o binding JSON-RPC pede um objeto de erro.
+        traceback.print_exc(file=sys.stderr)
+        return _erro(id_, INTERNAL_ERROR, "erro interno do agente")
     return JSONResponse({"jsonrpc": "2.0", "id": id_, "result": resultado})
 
 

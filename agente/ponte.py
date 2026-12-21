@@ -20,6 +20,7 @@ import json
 import re
 import secrets
 import sys
+import traceback
 from typing import Any
 
 from mcp_cliente import ClienteMCP, ErroTransporteMCP, RespostaMCP
@@ -33,6 +34,7 @@ _TRACEPARENT = re.compile(r"^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$")
 _PEDIDO = re.compile(r"^\s*reservar\s+(?P<resto>.+?)\s*$", re.IGNORECASE)
 _PAR = re.compile(r"(\w+)=(.*?)(?=\s+\w+=|\s*$)")
 _ESCOLHA = re.compile(r"^\s*escolha=(?P<valor>\S+)\s*$")
+INVALID_PARAMS = -32602  # e o que o servidor devolve para requestState expirado ou adulterado
 
 
 class PedidoInvalido(Exception):
@@ -63,7 +65,13 @@ def interpretar_pedido(texto: str) -> dict[str, str]:
 
 
 def texto_da_mensagem(mensagem: dict[str, Any]) -> str:
-    return " ".join(p["text"] for p in mensagem.get("parts") or [] if isinstance(p, dict) and "text" in p).strip()
+    partes = mensagem.get("parts") or []
+    return " ".join(p["text"] for p in partes if isinstance(p, dict) and isinstance(p.get("text"), str)).strip()
+
+
+def _objeto(valor: Any) -> dict[str, Any]:
+    """O que vem do servidor MCP e entrada externa: so usa o que tem a forma esperada."""
+    return valor if isinstance(valor, dict) else {}
 
 
 class Ponte:
@@ -111,10 +119,11 @@ class Ponte:
             argumentos = interpretar_pedido(texto)
             await self._descobrir(tarefa)
             resposta = await self.mcp.chamar_tool(TOOL_RESERVA, argumentos, self._traceparent(tarefa))
+            self._aplicar_resultado(tarefa, argumentos, resposta)
         except (PedidoInvalido, ErroTransporteMCP) as e:
             tarefa.mudar(FAILED, str(e))
-            return
-        self._aplicar_resultado(tarefa, argumentos, resposta)
+        except Exception:
+            self._falha_inesperada(tarefa)
 
     async def continuar(self, tarefa: Tarefa, texto: str) -> None:
         """SendMessage de continuacao de uma Task pausada em INPUT_REQUIRED."""
@@ -147,7 +156,28 @@ class Ponte:
             tarefa.mudar(INPUT_REQUIRED, pendente.pergunta)
             raise
         tarefa.pendente = None
-        self._aplicar_resultado(tarefa, pendente.argumentos, resposta)
+        try:
+            if _objeto(resposta.erro).get("code") == INVALID_PARAMS:
+                # O requestState expirou (a pessoa demorou mais que o TTL) ou foi
+                # recusado. Ele nao serve mais e o agente nao o reconstroi: faz o
+                # pedido original de novo, como request novo, e devolve a pergunta
+                # atualizada ao cliente A2A em vez de matar a Task.
+                print(f"agente: task {tarefa.id} requestState recusado, refazendo o pedido",
+                      file=sys.stderr, flush=True)
+                resposta = await self.mcp.chamar_tool(pendente.tool, pendente.argumentos, self._traceparent(tarefa))
+            self._aplicar_resultado(tarefa, pendente.argumentos, resposta)
+        except ErroTransporteMCP as e:
+            tarefa.mudar(FAILED, str(e))
+        except Exception:
+            self._falha_inesperada(tarefa)
+
+    @staticmethod
+    def _falha_inesperada(tarefa: Tarefa) -> None:
+        """Qualquer erro nao previsto termina a Task em FAILED, nunca a deixa presa em WORKING."""
+        traceback.print_exc(file=sys.stderr)
+        tarefa.pendente = None
+        if not tarefa.terminal:
+            tarefa.mudar(FAILED, "Erro interno do agente ao processar a Task")
 
     # ------------------------------------------------------------------ MCP -> A2A
 
@@ -157,7 +187,7 @@ class Ponte:
             tarefa.mudar(FAILED, f"Erro do servidor MCP ({erro.get('code')}): {erro.get('message')}")
             return
 
-        resultado = resposta.resultado
+        resultado = _objeto(resposta.resultado)
         if resultado.get("resultType") == "input_required":
             # >>> A PONTE: input_required do MCP vira TASK_STATE_INPUT_REQUIRED do A2A.
             pendente = self._pendente_de(argumentos, resultado)
@@ -168,13 +198,16 @@ class Ponte:
             tarefa.mudar(INPUT_REQUIRED, pendente.pergunta)
             return
 
-        texto = " ".join(p.get("text", "") for p in resultado.get("content") or [] if p.get("type") == "text")
+        blocos = resultado.get("content") if isinstance(resultado.get("content"), list) else []
+        texto = " ".join(
+            b["text"] for b in blocos if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
+        )
         if resultado.get("isError"):
             # Erro de execucao da tool: a mensagem exata vai para o historico da Task.
             tarefa.mudar(FAILED, texto or "A tool falhou sem mensagem")
             return
 
-        dados = resultado.get("structuredContent") or {}
+        dados = _objeto(resultado.get("structuredContent"))
         if dados.get("reservado") is False:
             tarefa.mudar(CANCELED, f"Nenhuma sala reservada: {dados.get('motivo') or 'recusado'}.")
             return
@@ -197,17 +230,18 @@ class Ponte:
     @staticmethod
     def _pendente_de(argumentos: dict[str, str], resultado: dict[str, Any]) -> Pendente | None:
         """Extrai a pergunta do input_required. O requestState nao e aberto: so guardado."""
-        pedidos = resultado.get("inputRequests") or {}
+        pedidos = _objeto(resultado.get("inputRequests"))
         request_state = resultado.get("requestState")
         if len(pedidos) != 1 or not isinstance(request_state, str):
             return None
         chave, pedido = next(iter(pedidos.items()))
-        params = pedido.get("params") or {}
+        pedido = _objeto(pedido)
+        params = _objeto(pedido.get("params"))
         if pedido.get("method") != "elicitation/create" or params.get("mode", "form") != "form":
             return None
-        campo = ((params.get("requestedSchema") or {}).get("properties") or {}).get("sala") or {}
+        campo = _objeto(_objeto(_objeto(params.get("requestedSchema")).get("properties")).get("sala"))
         opcoes = campo.get("enum") or ([campo["const"]] if "const" in campo else [])
-        if not opcoes:
+        if not isinstance(opcoes, list) or not opcoes:
             return None
         return Pendente(
             tool=TOOL_RESERVA,
