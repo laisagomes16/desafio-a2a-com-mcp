@@ -2,9 +2,10 @@
 
 Tres tools (listar_salas, consultar_disponibilidade, reservar_sala), um resource
 (politica://uso) e o ciclo de MRTR na reserva: quando a sala pedida esta ocupada,
-o resolver `escolha_de_sala` devolve um `Elicit`, e o SDK transforma isso em
-`resultType: input_required` com um `requestState` selado (AES-256-GCM, chave em
-REQUEST_STATE_SECRET). O servidor nao guarda nada entre a pergunta e o retry.
+`reservar_sala` devolve um `InputRequiredResult` cujo requestState carrega o
+pedido original e as alternativas oferecidas. O `RequestStateBoundary` do SDK sela
+esse estado (AES-256-GCM, chave em REQUEST_STATE_SECRET, validade de 10 minutos) e
+verifica a integridade no retry. O servidor nao guarda nada entre a pergunta e o retry.
 """
 
 from __future__ import annotations
@@ -14,15 +15,22 @@ import os
 import sys
 from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Any
 
-from pydantic import BaseModel, Field, create_model
+from mcp_types import (
+    INVALID_PARAMS,
+    MISSING_REQUIRED_CLIENT_CAPABILITY,
+    ElicitRequest,
+    ElicitRequestFormParams,
+    ElicitResult,
+    InputRequiredResult,
+)
+from pydantic import BaseModel
 
-from mcp.server.elicitation import AcceptedElicitation, ElicitationResult
-from mcp.server.mcpserver import MCPServer
-from mcp.server.mcpserver.exceptions import ResourceError, ToolError
-from mcp.server.mcpserver.resolve import Elicit, Resolve
+from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.request_state import RequestStateSecurity
+from mcp.shared.exceptions import MCPError
 
 from log_requests import RequestLogMiddleware
 from rede import servir
@@ -183,53 +191,113 @@ def consultar_disponibilidade(sala: str, inicio: str, fim: str) -> Disponibilida
     )
 
 
-def escolha_de_sala(sala: str, inicio: str, fim: str) -> Elicit[BaseModel] | None:
-    """Resolver do MRTR: roda antes do corpo da tool, em cada rodada.
+CHAVE_ESCOLHA = "escolha_de_sala"  # chave da elicitation em inputRequests/inputResponses
+MENSAGEM_ESCOLHA = "A sala pedida esta ocupada nesse intervalo. Escolha uma alternativa."
+VERSAO_ESTADO = 1
 
-    Sala livre: devolve None e o corpo reserva a sala pedida. Sala ocupada:
-    devolve um Elicit com as alternativas, e o SDK responde input_required (ou
-    -32021, se o cliente nao declarou elicitation em form mode). No retry, o SDK
-    reexecuta este resolver e casa a resposta do cliente com a pergunta.
+
+def _exigir_elicitation_form(ctx: Context) -> None:
+    """-32021 (HTTP 400) se o cliente nao declarou elicitation em form mode neste request.
+
+    Mesma regra do SDK: `elicitation: {}` sem modos vale como form (forma anterior
+    aos modos); declarar so `url` nao vale.
     """
-    ini, fi = validar(sala, inicio, fim)
-    if not conflitos(sala, ini, fi):
-        return None
-    opcoes = alternativas(sala, ini, fi)
+    capacidades = ctx.client_capabilities
+    elicitation = capacidades.elicitation if capacidades is not None else None
+    if elicitation is not None and (elicitation.form is not None or elicitation.url is None):
+        return
+    raise MCPError(
+        code=MISSING_REQUIRED_CLIENT_CAPABILITY,
+        message=f"Client did not declare the form elicitation capability required by {CHAVE_ESCOLHA!r}",
+        data={"requiredCapabilities": {"elicitation": {"form": {}}}},
+    )
+
+
+def _pedir_escolha(ctx: Context, pedido: dict[str, str]) -> InputRequiredResult:
+    """Sala pedida ocupada: termina a resposta pedindo a escolha (MRTR).
+
+    O servidor nao chama o cliente; ele devolve input_required com a pergunta e
+    um requestState que carrega o pedido e as alternativas oferecidas. O SDK sela
+    esse estado na saida, entao o que vai ao cliente e opaco e inadulteravel.
+    """
+    ini, fi = validar(pedido["sala"], pedido["inicio"], pedido["fim"])
+    opcoes = alternativas(pedido["sala"], ini, fi)
     if not opcoes:
         raise ToolError(ERRO_SEM_ALTERNATIVA)
-    Escolha = create_model(
-        "Escolha",
-        sala=(Literal[tuple(opcoes)], Field(title="Sala", description="Sala alternativa escolhida")),
+    _exigir_elicitation_form(ctx)
+    esquema = {
+        "type": "object",
+        "properties": {
+            "sala": {"type": "string", "title": "Sala", "description": "Sala alternativa escolhida", "enum": opcoes}
+        },
+        "required": ["sala"],
+    }
+    estado = {"v": VERSAO_ESTADO, "pedido": pedido, "opcoes": opcoes}
+    return InputRequiredResult(
+        input_requests={
+            CHAVE_ESCOLHA: ElicitRequest(
+                params=ElicitRequestFormParams(message=MENSAGEM_ESCOLHA, requested_schema=esquema)
+            )
+        },
+        request_state=json.dumps(estado, separators=(",", ":")),
     )
-    return Elicit("A sala pedida esta ocupada nesse intervalo. Escolha uma alternativa.", Escolha)
+
+
+def _ler_estado(bruto: str) -> tuple[dict[str, str], list[str]]:
+    """Le o requestState do retry. Quando chega aqui, o boundary do SDK ja decifrou,
+    verificou a integridade e a validade, e conferiu que o retry e da mesma tool com
+    os mesmos argumentos; adulterado ou vencido nem chega ao handler (-32602)."""
+    try:
+        estado = json.loads(bruto)
+        pedido, opcoes = estado["pedido"], estado["opcoes"]
+        if estado["v"] != VERSAO_ESTADO or not isinstance(pedido, dict) or not isinstance(opcoes, list):
+            raise ValueError
+    except (ValueError, KeyError, TypeError):
+        raise MCPError(code=INVALID_PARAMS, message="Invalid or expired requestState") from None
+    return pedido, opcoes
+
+
+def _reservar(pedido: dict[str, str], sala: str) -> ReservaOut:
+    reserva = criar_reserva(sala, pedido["inicio"], pedido["fim"], pedido["responsavel"])
+    return ReservaOut(
+        reserva=reserva["id"],
+        reservado=True,
+        sala=sala,
+        inicio=pedido["inicio"],
+        fim=pedido["fim"],
+        responsavel=pedido["responsavel"],
+        politica=POLITICA_VERSAO,
+    )
 
 
 @mcp.tool(description="Reserva uma sala. Se o intervalo estiver ocupado, pergunta qual alternativa usar.")
 def reservar_sala(
-    sala: str,
-    inicio: str,
-    fim: str,
-    responsavel: str,
-    escolha: Annotated[ElicitationResult[BaseModel], Resolve(escolha_de_sala)],
-) -> ReservaOut:
-    if not isinstance(escolha, AcceptedElicitation):
+    sala: str, inicio: str, fim: str, responsavel: str, ctx: Context
+) -> ReservaOut | InputRequiredResult:
+    if ctx.request_state is None:
+        # Primeira rodada.
+        pedido = {"sala": sala, "inicio": inicio, "fim": fim, "responsavel": responsavel}
+        ini, fi = validar(sala, inicio, fim)
+        if conflitos(sala, ini, fi):
+            return _pedir_escolha(ctx, pedido)
+        return _reservar(pedido, sala)
+
+    # Retry: o pedido sai do requestState selado, nunca dos argumentos reenviados.
+    pedido, opcoes = _ler_estado(ctx.request_state)
+    resposta = (ctx.input_responses or {}).get(CHAVE_ESCOLHA)
+    if not isinstance(resposta, ElicitResult):
+        raise MCPError(code=INVALID_PARAMS, message=f"inputResponses precisa trazer a resposta de {CHAVE_ESCOLHA!r}")
+    if resposta.action != "accept":
+        # decline ou cancel: conclui sem reservar, sem isError.
         return ReservaOut(reservado=False, motivo="recusado")
-    sala_final = sala if escolha.data is None else escolha.data.sala
-    # Defesa em profundidade: o SDK ja reexecuta o resolver no retry e descarta
-    # a resposta se as alternativas mudaram, mas a escrita nunca confia nisso.
-    ini, fi = validar(sala_final, inicio, fim)
-    if conflitos(sala_final, ini, fi):
-        raise ToolError(f"Sala ocupada no intervalo: {sala_final}")
-    reserva = criar_reserva(sala_final, inicio, fim, responsavel)
-    return ReservaOut(
-        reserva=reserva["id"],
-        reservado=True,
-        sala=sala_final,
-        inicio=inicio,
-        fim=fim,
-        responsavel=responsavel,
-        politica=POLITICA_VERSAO,
-    )
+    escolhida = (resposta.content or {}).get("sala")
+    if escolhida not in opcoes:
+        raise MCPError(code=INVALID_PARAMS, message="A sala escolhida nao esta entre as alternativas oferecidas")
+    ini, fi = validar(escolhida, pedido["inicio"], pedido["fim"])
+    if conflitos(escolhida, ini, fi):
+        # A alternativa foi ocupada depois da pergunta: pergunta de novo com as atuais.
+        return _pedir_escolha(ctx, pedido)
+    return _reservar(pedido, escolhida)
 
 
 @mcp.resource("politica://uso", name="politica-de-uso", mime_type="text/markdown",
